@@ -10,6 +10,30 @@ SHEETS_WEBHOOK_URL = (
     "AKfycbxIYc2Xb1LItHfuSTMvQ6zaCRujdYmTNVY4qiQiU4rZi61IN8I_hkjRzrlkC6OJLCnnCg/exec"
 )
 
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+
+
+def is_hindi_page(page_text: str) -> bool:
+    """Return True when Devanagari characters dominate over ASCII letters."""
+    dev_count = len(DEVANAGARI_RE.findall(page_text))
+    eng_count = len(ASCII_LETTER_RE.findall(page_text))
+    return dev_count >= 25 and dev_count > eng_count * 0.25
+
+
+def strip_hindi_lines(text: str) -> str:
+    """Drop individual Hindi lines in case a page mixes English and Hindi."""
+    kept: list[str] = []
+    for line in text.splitlines():
+        dev = len(DEVANAGARI_RE.findall(line))
+        eng = len(ASCII_LETTER_RE.findall(line))
+        if dev >= 3 and dev >= eng:
+            continue
+        # Remove inline Devanagari fragments left inside otherwise English lines
+        cleaned_line = DEVANAGARI_RE.sub("", line)
+        kept.append(cleaned_line)
+    return "\n".join(kept)
+
 
 def clean_text(raw: str) -> str:
     text = raw.replace("\u200b", "").replace("\ufeff", "").replace("\u00a0", " ")
@@ -31,7 +55,13 @@ def clean_text(raw: str) -> str:
 
 def read_pdf_pages(pdf_path: Path) -> list[str]:
     doc = pymupdf.open(pdf_path)
-    return [clean_text(page.get_text("text")) for page in doc]
+    pages: list[str] = []
+    for page in doc:
+        raw = clean_text(page.get_text("text"))
+        if is_hindi_page(raw):
+            continue
+        pages.append(strip_hindi_lines(raw))
+    return pages
 
 
 def detect_pdf_metadata(text: str, question_count: int) -> tuple[float, int]:

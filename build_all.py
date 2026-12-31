@@ -13,7 +13,7 @@ def extract_test_number(filename: str) -> int | None:
     if not match:
         return None
     num = int(match.group(1))
-    return num if 1 <= num <= 37 else None
+    return num if 1 <= num <= 99 else None
 
 
 def is_solution(filename: str) -> bool:
@@ -26,7 +26,7 @@ def main():
     for pdf in sorted(PDF_DIR.glob("*.pdf")):
         num = extract_test_number(pdf.name)
         if num is None:
-            print(f"SKIP (no test number 01-37): {pdf.name}")
+            print(f"SKIP (no test number 01-99): {pdf.name}")
             continue
         bucket = groups.setdefault(num, {"q": [], "s": []})
         if is_solution(pdf.name):
@@ -35,7 +35,7 @@ def main():
             bucket["q"].append(pdf)
 
     built = []
-    for num in range(1, 38):
+    for num in sorted(groups):
         bucket = groups.get(num)
         if not bucket or not bucket["q"] or not bucket["s"]:
             print(f"MISSING PAIR for Test {num:02d}: {bucket or 'no files'}")

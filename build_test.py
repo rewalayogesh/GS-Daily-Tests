@@ -29,7 +29,6 @@ def strip_hindi_lines(text: str) -> str:
         eng = len(ASCII_LETTER_RE.findall(line))
         if dev >= 3 and dev >= eng:
             continue
-        # Remove inline Devanagari fragments left inside otherwise English lines
         cleaned_line = DEVANAGARI_RE.sub("", line)
         kept.append(cleaned_line)
     return "\n".join(kept)
@@ -96,8 +95,12 @@ def parse_questions(pages: list[str]) -> dict[int, dict]:
     body_pages = [
         p
         for p in pages
-        if re.search(r"\([aA]\)", p) and re.search(r"\([bB]\)", p)
+        if re.search(r"(?m)^\s*\([aA]\)", p) and re.search(r"(?m)^\s*\([bB]\)", p)
     ]
+    if not body_pages:
+        body_pages = [
+            p for p in pages if re.search(r"\([aA]\)", p) and re.search(r"\([bB]\)", p)
+        ]
     full_text = "\n" + "\n".join(body_pages if body_pages else pages)
 
     q_starts: list[tuple[int, int, int]] = []
@@ -114,29 +117,39 @@ def parse_questions(pages: list[str]) -> dict[int, dict]:
         end_idx = search_pos + m.end()
         q_starts.append((q_num, start_idx, end_idx))
 
-        opt_advance = re.search(r"\([dD]\)|\([cC]\)|\([aA]\)", full_text[end_idx:])
-        search_pos = end_idx + (opt_advance.end() if opt_advance else 5)
+        # Jump past this question's actual (d) option marker so inline mentions like
+        # "Article 19(1)(a)" or inner numbered lists ("1.", "2.", "3.") never hijack
+        # the next question number.
+        opt_d = re.search(r"(?m)^\s*\([dD]\)\s*", full_text[end_idx:])
+        if not opt_d:
+            opt_d = re.search(r"\([dD]\)\s*", full_text[end_idx:])
+        search_pos = end_idx + (opt_d.end() if opt_d else 5)
 
     parsed: dict[int, dict] = {}
-    opt_re = re.compile(r"(?:^|[\n\s])\(([a-dA-D])\)\s*")
+    opt_line_re = re.compile(r"(?m)^\s*\(([a-dA-D])\)\s*")
+    opt_any_re = re.compile(r"(?:^|[\n\s])\(([a-dA-D])\)\s*")
+
+    def pick_abcd(block: str, pattern: re.Pattern[str]) -> dict[str, tuple[int, int]]:
+        chosen: dict[str, tuple[int, int]] = {}
+        for om in pattern.finditer(block):
+            key = om.group(1).lower()
+            if key == "a":
+                chosen = {"a": (om.start(), om.end())}
+            elif key == "b" and "a" in chosen:
+                chosen["b"] = (om.start(), om.end())
+            elif key == "c" and "b" in chosen:
+                chosen["c"] = (om.start(), om.end())
+            elif key == "d" and "c" in chosen:
+                chosen["d"] = (om.start(), om.end())
+        return chosen
 
     for i, (q_num, _, body_start) in enumerate(q_starts):
         block_end = q_starts[i + 1][1] if i + 1 < len(q_starts) else len(full_text)
         block = full_text[body_start:block_end]
 
-        matches = list(opt_re.finditer(block))
-        chosen_opts: dict[str, tuple[int, int]] = {}
-        for om in matches:
-            key = om.group(1).lower()
-            if key == "a":
-                chosen_opts = {"a": (om.start(), om.end())}
-            elif key == "b" and "a" in chosen_opts:
-                chosen_opts["b"] = (om.start(), om.end())
-            elif key == "c" and "b" in chosen_opts:
-                chosen_opts["c"] = (om.start(), om.end())
-            elif key == "d" and "c" in chosen_opts:
-                chosen_opts["d"] = (om.start(), om.end())
-
+        chosen_opts = pick_abcd(block, opt_line_re)
+        if set(chosen_opts.keys()) != {"a", "b", "c", "d"}:
+            chosen_opts = pick_abcd(block, opt_any_re)
         if set(chosen_opts.keys()) != {"a", "b", "c", "d"}:
             continue
 

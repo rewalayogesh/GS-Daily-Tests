@@ -14,23 +14,18 @@ DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 
 
-def is_hindi_page(page_text: str) -> bool:
-    """Return True when Devanagari characters dominate over ASCII letters."""
-    dev_count = len(DEVANAGARI_RE.findall(page_text))
-    eng_count = len(ASCII_LETTER_RE.findall(page_text))
-    return dev_count >= 25 and dev_count > eng_count * 0.25
-
-
-def strip_hindi_lines(text: str) -> str:
-    """Drop individual Hindi lines in case a page mixes English and Hindi."""
+def strip_hindi_content(text: str) -> str:
+    """Drop Hindi lines regardless of how many Devanagari characters are on the page."""
     kept: list[str] = []
     for line in text.splitlines():
         dev = len(DEVANAGARI_RE.findall(line))
         eng = len(ASCII_LETTER_RE.findall(line))
-        if dev >= 3 and dev >= eng:
+        if dev > 0 and dev >= eng:
             continue
         cleaned_line = DEVANAGARI_RE.sub("", line)
-        kept.append(cleaned_line)
+        cleaned_line = re.sub(r"[ \t]+", " ", cleaned_line).strip()
+        if cleaned_line:
+            kept.append(cleaned_line)
     return "\n".join(kept)
 
 
@@ -38,12 +33,7 @@ def clean_text(raw: str) -> str:
     text = raw.replace("\u200b", "").replace("\ufeff", "").replace("\u00a0", " ")
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r" *\n *", "\n", text)
-    # Rejoin split multi-digit question numbers in narrow PDF columns (e.g. "1\n0." or "1 0.")
-    text = re.sub(
-        r"(?m)^(\d)[ \t\n](\d)[ \t\n]*\.",
-        r"\1\2.",
-        text,
-    )
+    text = re.sub(r"(?m)^(\d)[ \t\n](\d)[ \t\n]*\.", r"\1\2.", text)
     text = re.sub(
         r"(?m)^(\d)[ \t\n](\d)[ \t\n](\d)[ \t\n]*\.",
         r"\1\2\3.",
@@ -53,13 +43,14 @@ def clean_text(raw: str) -> str:
 
 
 def read_pdf_pages(pdf_path: Path) -> list[str]:
+    """Never drop a page based on Hindi count; strip Hindi content on every page."""
     doc = pymupdf.open(pdf_path)
     pages: list[str] = []
     for page in doc:
         raw = clean_text(page.get_text("text"))
-        if is_hindi_page(raw):
-            continue
-        pages.append(strip_hindi_lines(raw))
+        cleaned = clean_text(strip_hindi_content(raw))
+        if cleaned.strip():
+            pages.append(cleaned)
     return pages
 
 
@@ -91,6 +82,11 @@ def detect_pdf_metadata(text: str, question_count: int) -> tuple[float, int]:
     return max_marks, minutes
 
 
+def english_score(candidate: dict) -> int:
+    combined = candidate["q"] + " " + " ".join(candidate["options"].values())
+    return len(ASCII_LETTER_RE.findall(combined))
+
+
 def parse_questions(pages: list[str]) -> dict[int, dict]:
     body_pages = [
         p
@@ -103,29 +99,7 @@ def parse_questions(pages: list[str]) -> dict[int, dict]:
         ]
     full_text = "\n" + "\n".join(body_pages if body_pages else pages)
 
-    q_starts: list[tuple[int, int, int]] = []
-    search_pos = 0
-    for q_num in range(1, 151):
-        digits_pat = r"\s*".join(list(str(q_num)))
-        m = re.search(
-            rf"(?:^|\n)\s*(?:Q\.?\s*)?{digits_pat}\s*\.\s*",
-            full_text[search_pos:],
-        )
-        if not m:
-            continue
-        start_idx = search_pos + m.start()
-        end_idx = search_pos + m.end()
-        q_starts.append((q_num, start_idx, end_idx))
-
-        # Jump past this question's actual (d) option marker so inline mentions like
-        # "Article 19(1)(a)" or inner numbered lists ("1.", "2.", "3.") never hijack
-        # the next question number.
-        opt_d = re.search(r"(?m)^\s*\([dD]\)\s*", full_text[end_idx:])
-        if not opt_d:
-            opt_d = re.search(r"\([dD]\)\s*", full_text[end_idx:])
-        search_pos = end_idx + (opt_d.end() if opt_d else 5)
-
-    parsed: dict[int, dict] = {}
+    q_header_re = re.compile(r"(?m)^\s*(?:Q\.?\s*)?(\d{1,3})\s*\.\s*")
     opt_line_re = re.compile(r"(?m)^\s*\(([a-dA-D])\)\s*")
     opt_any_re = re.compile(r"(?:^|[\n\s])\(([a-dA-D])\)\s*")
 
@@ -143,8 +117,45 @@ def parse_questions(pages: list[str]) -> dict[int, dict]:
                 chosen["d"] = (om.start(), om.end())
         return chosen
 
-    for i, (q_num, _, body_start) in enumerate(q_starts):
-        block_end = q_starts[i + 1][1] if i + 1 < len(q_starts) else len(full_text)
+    def clean_opt(chunk: str) -> str:
+        chunk = re.sub(
+            r"\n.*?(?:Prelims Navigator|Test\s*-\s*\d+).*$",
+            "",
+            chunk,
+            flags=re.I | re.S,
+        )
+        return re.sub(r"\s+", " ", chunk).strip()
+
+    # Collect every question header occurrence (including bilingual duplicates)
+    headers = [
+        (int(m.group(1)), m.start(), m.end())
+        for m in q_header_re.finditer(full_text)
+        if 1 <= int(m.group(1)) <= 150
+    ]
+
+    # Filter out inner numbered list items (1., 2., 3.) that sit before the parent's (a)-(d)
+    real_headers: list[tuple[int, int, int]] = []
+    min_next_pos = 0
+    for q_num, start_idx, end_idx in headers:
+        if start_idx < min_next_pos:
+            continue
+        # Find the (d) option ending this question block if one follows before the next header
+        opt_d = re.search(r"(?m)^\s*\([dD]\)\s*", full_text[end_idx:])
+        if not opt_d:
+            opt_d = re.search(r"\([dD]\)\s*", full_text[end_idx:])
+        real_headers.append((q_num, start_idx, end_idx))
+        if opt_d:
+            min_next_pos = end_idx + opt_d.end()
+        else:
+            min_next_pos = end_idx + 1
+
+    parsed: dict[int, dict] = {}
+    seen_fingerprints: set[str] = set()
+
+    for i, (q_num, _, body_start) in enumerate(real_headers):
+        block_end = (
+            real_headers[i + 1][1] if i + 1 < len(real_headers) else len(full_text)
+        )
         block = full_text[body_start:block_end]
 
         chosen_opts = pick_abcd(block, opt_line_re)
@@ -166,16 +177,7 @@ def parse_questions(pages: list[str]) -> dict[int, dict]:
         )
         stem = re.sub(r"[ \t]+", " ", stem).strip()
 
-        def clean_opt(chunk: str) -> str:
-            chunk = re.sub(
-                r"\n.*?(?:Prelims Navigator|Test\s*-\s*\d+).*$",
-                "",
-                chunk,
-                flags=re.I | re.S,
-            )
-            return re.sub(r"\s+", " ", chunk).strip()
-
-        parsed[q_num] = {
+        candidate = {
             "q": stem,
             "options": {
                 "a": clean_opt(block[a_e:b_s]),
@@ -184,6 +186,23 @@ def parse_questions(pages: list[str]) -> dict[int, dict]:
                 "d": clean_opt(block[d_e:]),
             },
         }
+
+        # Require real English content so stripped Hindi skeletons never win
+        eng_count = english_score(candidate)
+        if eng_count < 12 or len(stem) < 10:
+            continue
+
+        # Deduplicate by question number (keeping the richest English version) and text fingerprint
+        fingerprint = re.sub(r"[^a-z0-9]+", "", stem.lower())[:120]
+        if q_num in parsed:
+            if eng_count > english_score(parsed[q_num]):
+                parsed[q_num] = candidate
+            continue
+        if fingerprint in seen_fingerprints:
+            continue
+
+        seen_fingerprints.add(fingerprint)
+        parsed[q_num] = candidate
 
     return parsed
 

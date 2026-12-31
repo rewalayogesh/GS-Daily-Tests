@@ -104,6 +104,7 @@ def parse_questions(pages: list[str]) -> dict[int, dict]:
     full_text = "\n" + "\n".join(body_pages if body_pages else pages)
     # Remove footer and watermark lines only, never the text around them
     full_text = PAGE_NOISE_RE.sub("", full_text)
+    full_text = re.sub(r"(?m)^\d{1,3} ?\.\n(?=\d{1,3} ?\.)", "", full_text)
 
     q_header_re = re.compile(r"(?m)^\s*(?:Q\.?\s*)?(\d{1,3})\s*\.\s*")
     opt_line_re = re.compile(r"(?m)^\s*\(([a-dA-D])\)\s*")

@@ -12,6 +12,10 @@ SHEETS_WEBHOOK_URL = (
 
 DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+PAGE_NOISE_RE = re.compile(
+    r"(?im)^(?:Prelims Navigator Program.*|Shared Freely By.*|https?://t\.me/\S*"
+    r"|Test ?- ?\d+ ?\(.*\).*(?:\n\d{1,3}$)?)(?:\n|$)"
+)
 
 
 def strip_hindi_content(text: str) -> str:
@@ -98,6 +102,8 @@ def parse_questions(pages: list[str]) -> dict[int, dict]:
             p for p in pages if re.search(r"\([aA]\)", p) and re.search(r"\([bB]\)", p)
         ]
     full_text = "\n" + "\n".join(body_pages if body_pages else pages)
+    # Remove footer and watermark lines only, never the text around them
+    full_text = PAGE_NOISE_RE.sub("", full_text)
 
     q_header_re = re.compile(r"(?m)^\s*(?:Q\.?\s*)?(\d{1,3})\s*\.\s*")
     opt_line_re = re.compile(r"(?m)^\s*\(([a-dA-D])\)\s*")
@@ -118,12 +124,6 @@ def parse_questions(pages: list[str]) -> dict[int, dict]:
         return chosen
 
     def clean_opt(chunk: str) -> str:
-        chunk = re.sub(
-            r"\n.*?(?:Prelims Navigator|Test\s*-\s*\d+).*$",
-            "",
-            chunk,
-            flags=re.I | re.S,
-        )
         return re.sub(r"\s+", " ", chunk).strip()
 
     # Collect every question header occurrence (including bilingual duplicates)
